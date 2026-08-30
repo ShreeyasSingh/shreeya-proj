@@ -1,0 +1,20 @@
+{
+  "exam_name": "Demo Short Answer Exam",
+  "questions": [
+    {
+      "question": "What is photosynthesis?",
+      "reference": "Photosynthesis is the process used by plants to make food. It converts sunlight into chemical energy. It happens in the chloroplasts.",
+      "max_mark": 5.0
+    },
+    {
+      "question": "What is recursion?",
+      "reference": "Recursion is when a function calls itself to solve a smaller instance of the same problem. It requires a base case to stop.",
+      "max_mark": 5.0
+    },
+    {
+      "question": "What does TCP stand for?",
+      "reference": "Transmission Control Protocol is a reliable, connection-oriented protocol used in computer networking. It provides ordered delivery of data over networks.",
+      "max_mark": 5.0
+    }
+  ]
+}
