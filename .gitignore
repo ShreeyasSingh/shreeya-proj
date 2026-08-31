@@ -6,8 +6,13 @@ venv/
 .pytest_cache/
 .ipynb_checkpoints/
 
+.env
+.env.*
+*.key
+
 data/raw/
 data/processed/bert_cache*.pkl
+data/processed/nli_cache*.pkl
 data/processed/mohler.csv
 data/processed/mohler_source.txt
 results/comparison.csv

@@ -30,6 +30,17 @@ def test_split_handles_empty():
     assert split_into_concepts("   ") == []
 
 
+def test_split_into_concepts_merges_short_leadin_fragment():
+    # A stray line break (e.g. text pasted from a word processor) can split
+    # a sentence's lead-in word onto its own line. It must be merged into
+    # the next concept, not silently dropped (which would remove it from
+    # concept-coverage feedback entirely).
+    text = "Recursion\n\n\nis when a function calls itself.\n\nIt needs a base case."
+    out = split_into_concepts(text)
+    assert any("Recursion" in c and "calls itself" in c for c in out)
+    assert any("base case" in c for c in out)
+
+
 def test_feedback_summary_with_no_concepts():
     assert feedback_summary([]) == "No concepts to evaluate."
 
@@ -180,3 +191,21 @@ def test_grade_class_bulk(bert_grader):
     )
     assert s1["percentage"] > 50
     assert s2["percentage"] < 50
+
+
+def test_grade_class_reports_which_student_has_mismatched_answers():
+    """A student with the wrong number of answers must fail fast with a
+    message naming the student, instead of a bare/confusing length-mismatch
+    error from deep inside `grade_exam` (or, worse, a silent misalignment)."""
+    from unittest.mock import MagicMock
+
+    from src.grader import BertGrader
+
+    fake_bert = MagicMock()
+    grader = BertGrader(bert=fake_bert)
+
+    exam = [{"question": "Q1", "reference": "ref answer", "max_mark": 5.0}]
+    students = [{"student_id": "Alice", "answers": ["a", "b"]}]  # 2 vs 1 question
+
+    with pytest.raises(ValueError, match="Alice"):
+        grader.grade_class(students, exam)

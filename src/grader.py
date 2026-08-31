@@ -16,28 +16,91 @@ from typing import Iterable
 import pandas as pd
 
 from .bert_model import BertScorer
-from .feedback import ConceptFeedback, concept_feedback, length_confidence
+from .entailment import NliScorer, question_conditioned
+from .feedback import (
+    ConceptFeedback,
+    concept_feedback,
+    length_confidence,
+    structure_confidence,
+)
 from .tfidf_model import TfidfScorer
 
 
 DEFAULT_MAX_MARK = 5.0
 
-# Calibration window for production grading: typical SBERT cosine values for
-# *correct* short answers cluster around 0.6–0.85, while *clearly wrong* ones
-# sit below 0.2. A raw `similarity * max_mark` would punish correct paraphrases
-# (cosine ~0.6 -> 3/5). We linearly stretch the [LOW, HIGH] window onto
-# [0, max_mark] for the teacher app.
-CALIBRATION_LOW = 0.20
-CALIBRATION_HIGH = 0.80
+# Calibration window for production grading.
+#
+# Measured SBERT cosine on this project's benchmark (see tests/grading_cases.py):
+# genuinely unrelated text sits near 0.00-0.15, but *same-topic-but-wrong*
+# answers sit at 0.55-0.90 — overlapping the correct answers completely. The
+# old 0.20 floor therefore handed most of the mark to anything vaguely on
+# topic. The window is now tight enough that cosine only speaks up when the
+# wording really is close, and it is no longer the dominant term in the mark.
+CALIBRATION_LOW = 0.45
+CALIBRATION_HIGH = 0.85
 
-# Final mark blends overall cosine similarity with how many concepts of the
-# reference the student actually covered. Pure cosine is misleading: a wrong
-# answer like "human body has 100 bones" can score 0.5 against a 50-word
-# anatomy reference just because "human body" is shared. Concept coverage
-# (how many sentences/clauses of the reference were addressed) is much more
-# faithful to whether the student got it right.
-MARK_BLEND_COSINE = 0.4
-MARK_BLEND_COVERAGE = 0.6
+# Final mark blends whole-answer cosine similarity with concept coverage.
+#
+# Coverage now comes from a BERT cross-encoder asking "does this answer
+# actually assert this claim?" (see feedback.concept_feedback) rather than
+# from a cosine threshold, so it is far more trustworthy than the raw
+# similarity and carries almost all of the weight. Cosine is retained only
+# as a small relevance term so on-topic near-misses degrade smoothly instead
+# of snapping to zero.
+#
+# 0.10/0.90 was selected by sweeping the blend against tests/grading_cases.py:
+# higher cosine weight consistently let vague, on-topic non-answers back over
+# the line (it is precisely the signal that cannot tell them apart).
+MARK_BLEND_COSINE = 0.10
+MARK_BLEND_COVERAGE = 0.90
+
+# A student answer that *contradicts* the reference is worse than one that
+# says nothing: it is a confidently wrong answer. Cosine cannot detect this
+# at all ("a function never calls itself" scores 0.89 against "a function
+# calls itself"), which is why the NLI cross-encoder exists. Above this
+# probability the mark is floored to zero and the answer is flagged for
+# review so the teacher sees why.
+CONTRADICTION_VETO = 0.5
+
+# A concept only counts toward the contradiction check if the student
+# actually wrote about it. Contradicting a claim requires having addressed
+# it; saying nothing about it is not disagreement. Cosine similarity between
+# the answer and the concept is used as that "did they go near this?" gate.
+CONTRADICTION_CONCEPT_SIMILARITY_GATE = 0.5
+
+# Cosine must never *originate* credit, only modulate it.
+#
+# Because the mark is a weighted sum, the cosine term used to leak a sliver of
+# credit to answers that stated nothing at all: a vague non-answer covering 2%
+# of the reference still collected ~0.14/5 purely for being on-topic. A mark
+# like that is noise, not partial credit, and it reads as an endorsement to
+# whoever sees the gradebook.
+#
+# Below this coverage the student has not asserted any part of the reference,
+# so the mark is zero no matter how topically similar the wording is. 0.20 is
+# the lowest floor that zeroes every wrong answer in tests/grading_cases.py;
+# higher floors score identically, so this is the least aggressive setting
+# that does the job.
+MIN_COVERAGE_FOR_CREDIT = 0.20
+
+# ...unless the student clearly stated at least one concept. On a long
+# reference, mean coverage is low by construction for an answer that only
+# addresses part of it, and the floor would then flatten a genuinely partial
+# answer to zero. If any single concept scores this well, the student has
+# demonstrably asserted something and the floor does not apply. Wrong and
+# vague answers never reach this on any concept, so it costs nothing in
+# safety.
+CONCEPT_SCORE_EXEMPTING_FLOOR = 0.5
+
+# Final dead zone: anything below this fraction of the max mark is rounded to
+# a clean 0 rather than shown as "0.07 / 5".
+MARK_EPSILON_FRACTION = 0.02
+
+# The "did the answer entail the whole reference?" fallback only applies to
+# references this short (in concepts). Beyond it, the clauses are genuinely
+# separate facts that must each be earned, and asking a cross-encoder to judge
+# entailment of a many-claim hypothesis is unreliable in both directions.
+MAX_CONCEPTS_FOR_WHOLE_REFERENCE_FALLBACK = 2
 
 # Cosine-similarity range where the grader is least confident — answers in
 # this band share some vocabulary with the reference but the model can't
@@ -163,19 +226,33 @@ class QuestionGrade:
     mark: float
     max_mark: float
     feedback: list[ConceptFeedback] = field(default_factory=list)
+    coverage: float = 0.0
+    contradiction: float = 0.0
+    graded_with_nli: bool = False
+
+    @property
+    def contradicted(self) -> bool:
+        """The answer asserts something that conflicts with the reference."""
+        return self.contradiction >= CONTRADICTION_VETO
 
     @property
     def needs_review(self) -> bool:
-        # Flag for manual review when either signal is borderline:
-        # cosine in the band where SBERT can't distinguish right-vs-wrong,
-        # or the final mark itself sits in the middle of the range.
         if self.max_mark <= 0:
             return False
+        # A contradiction is a confident zero, but it's exactly the case a
+        # teacher should eyeball — the model is claiming the student said the
+        # opposite of the reference.
+        if self.contradicted:
+            return True
         mark_fraction = self.mark / self.max_mark
-        return (
-            needs_review(self.similarity)
-            or 0.30 <= mark_fraction <= 0.70
-        )
+        if 0.30 <= mark_fraction <= 0.70:
+            return True
+        # Without the cross-encoder the grade rests on cosine alone, which
+        # cannot separate "correct paraphrase" from "wrong but on-topic", so
+        # the old similarity review band still applies.
+        if not self.graded_with_nli:
+            return needs_review(self.similarity)
+        return False
 
 
 def grades_to_row(student_id: str, grades: list[QuestionGrade]) -> dict:
@@ -203,10 +280,41 @@ def grades_to_row(student_id: str, grades: list[QuestionGrade]) -> dict:
 
 
 class BertGrader:
-    """SBERT-only grader for the teacher app."""
+    """BERT grader for the teacher app.
 
-    def __init__(self, bert: BertScorer | None = None) -> None:
+    Two BERT models cooperate here:
+
+    - a **bi-encoder** (Sentence-BERT) for cosine similarity, which measures
+      whether the answer is on-topic and close in wording, and
+    - a **cross-encoder** fine-tuned on NLI, which reads the answer and the
+      reference together and judges whether the answer actually *asserts*
+      the reference's claims (and whether it contradicts them).
+
+    The cross-encoder does the real grading work. Cosine alone ranks wrong
+    answers *above* correct ones on this project's benchmark — a negated
+    answer scores 0.89 where a correct paraphrase scores 0.64 — because a
+    correct paraphrase deliberately changes the wording while a confidently
+    wrong answer keeps it. See ``src/entailment.py`` for the measurements.
+
+    If the cross-encoder cannot be loaded (e.g. offline on first run) the
+    grader falls back to the similarity-only path and flags borderline
+    answers for review instead of failing.
+    """
+
+    def __init__(
+        self,
+        bert: BertScorer | None = None,
+        nli: NliScorer | None = None,
+        use_nli: bool = True,
+    ) -> None:
         self.bert = bert or BertScorer()
+        if nli is None and use_nli:
+            nli = NliScorer()
+        self.nli = nli if use_nli else None
+
+    @property
+    def nli_available(self) -> bool:
+        return self.nli is not None and self.nli.available
 
     def grade_question(
         self,
@@ -234,13 +342,106 @@ class BertGrader:
         self.bert.encode([student_answer, reference_answer] + concepts)
 
         sim = self.bert.score(student_answer, reference_answer)
-        fb = concept_feedback(student_answer, reference_answer, self.bert)
+        use_nli = self.nli_available
+        fb = concept_feedback(
+            student_answer,
+            reference_answer,
+            self.bert,
+            nli=self.nli if use_nli else None,
+            question=question,
+        )
 
+        # Coverage is the mean of the *continuous* per-concept scores. The
+        # old version counted booleans over a 0.55 cosine threshold, which
+        # on a typical one-sentence reference made 60% of the mark a coin
+        # flip: any topical answer tripped the threshold and instantly
+        # banked full coverage.
         if fb:
-            coverage = sum(1 for f in fb if f.covered) / len(fb)
-            mark = blend_mark(sim, coverage, max_mark)
+            coverage = sum(f.score for f in fb) / len(fb)
+            if use_nli and len(fb) <= MAX_CONCEPTS_FOR_WHOLE_REFERENCE_FALLBACK:
+                # Splitting a *short* reference into clauses can produce
+                # concepts that restate each other ("is the powerhouse of the
+                # cell" vs "producing ATP through cellular respiration"). A
+                # correct answer often states the shared idea once, which the
+                # mean over clauses then scores as only half-covered. So also
+                # ask whether the answer entails the reference as a whole and
+                # take the better reading.
+                #
+                # Only for short references. On a long multi-claim reference
+                # this fallback is both unnecessary (clauses are genuinely
+                # distinct facts, not restatements) and unsafe: entailment
+                # over a many-claim hypothesis is out of distribution for the
+                # model, so a high score there could hand full marks to an
+                # answer covering a fraction of the required content.
+                whole = self.nli.entailment(
+                    question_conditioned(question, student_answer),
+                    reference_answer,
+                ).entailment
+                coverage = max(coverage, float(whole))
+            # Weights passed explicitly (rather than relying on blend_mark's
+            # defaults, which bind at import time) so the tuning script can
+            # sweep them by patching the module constants.
+            mark = blend_mark(
+                sim,
+                coverage,
+                max_mark,
+                cosine_weight=MARK_BLEND_COSINE,
+                coverage_weight=MARK_BLEND_COVERAGE,
+            )
         else:
+            coverage = 0.0
             mark = calibrated_similarity_to_mark(sim, max_mark)
+
+        # Whole-answer contradiction check, in addition to the per-concept
+        # one. A student can contradict the reference's overall claim without
+        # contradicting any single clause of it.
+        # Contradiction is judged against the reference *as a whole*, and
+        # deliberately NOT as the max over per-concept contradictions.
+        #
+        # An NLI model asked whether an answer contradicts a claim the student
+        # simply never mentioned tends to answer "contradiction" rather than
+        # "neutral". On a 7-sentence reference, an answer made of three
+        # *verbatim* sentences from that reference scored 0.986 per-concept
+        # contradiction (against the four claims it didn't mention) and was
+        # vetoed to 0. Not mentioning a claim means *not covered* — which
+        # coverage already accounts for — not *contradicted*.
+        #
+        # The whole-reference check separates the two cleanly on the same
+        # example: 0.002 for the partial-but-correct answers versus 0.995 for
+        # a genuinely contradictory one.
+        #
+        # NB: the bare answer is used here, *not* the question-conditioned
+        # premise. The reverse direction would otherwise put an interrogative
+        # in the hypothesis slot, which the NLI model cannot interpret — that
+        # reported contradiction 0.94 for a correct answer and zeroed it.
+        # Two independent contradiction detectors must agree (hence ``min``).
+        # Each is reliable in the region where the other is not:
+        #
+        #   whole-reference: correct on a partial answer (0.002) but fires
+        #       spuriously when the answer covers very little of a long
+        #       reference (0.847 for one verbatim sentence out of seven).
+        #   per-concept:     correct there (0.000), but fires on claims the
+        #       student never mentioned unless gated on having addressed them.
+        #
+        # Requiring both suppresses each one's false positives while keeping
+        # genuine contradictions, which score high on both (0.995 / 0.998).
+        contradiction = 0.0
+        if use_nli:
+            whole_reference = self.nli.bidirectional_contradiction(
+                student_answer, reference_answer
+            )
+            addressed = [
+                f.contradiction
+                for f in fb
+                if f.raw_similarity >= CONTRADICTION_CONCEPT_SIMILARITY_GATE
+            ]
+            contradiction = (
+                min(whole_reference, max(addressed, default=0.0))
+                if fb
+                else whole_reference
+            )
+            if contradiction >= CONTRADICTION_VETO:
+                mark = 0.0
 
         # Guard against short/keyword-only answers riding cosine similarity's
         # baseline overlap bias to a nonzero mark despite covering none of
@@ -258,6 +459,27 @@ class BertGrader:
         else:
             mark *= confidence
 
+        # Keyword soup: the reference's content words with the grammar
+        # stripped out. It scores high cosine and can even read as
+        # entailment, because every right word is present.
+        mark *= structure_confidence(student_answer, reference_answer)
+
+        # The student asserted essentially none of the reference. Whatever
+        # similarity the wording has is topical coincidence, not partial
+        # understanding, so it earns nothing. Exempt answers that clearly
+        # nailed at least one concept — on a long reference those are partial
+        # answers, not empty ones.
+        best_concept = max((f.score for f in fb), default=0.0)
+        if (
+            coverage < MIN_COVERAGE_FOR_CREDIT
+            and best_concept < CONCEPT_SCORE_EXEMPTING_FLOOR
+        ):
+            mark = 0.0
+
+        # Snap noise-level residuals to a clean zero.
+        if max_mark > 0 and mark < MARK_EPSILON_FRACTION * max_mark:
+            mark = 0.0
+
         return QuestionGrade(
             question=question,
             student_answer=student_answer,
@@ -266,6 +488,9 @@ class BertGrader:
             mark=mark,
             max_mark=max_mark,
             feedback=fb if with_feedback else [],
+            coverage=coverage,
+            contradiction=contradiction,
+            graded_with_nli=use_nli,
         )
 
     def grade_exam(
@@ -306,6 +531,14 @@ class BertGrader:
         refs = [q["reference"] for q in exam]
         max_marks = [float(q.get("max_mark", DEFAULT_MAX_MARK)) for q in exam]
 
+        for st in students:
+            if len(st["answers"]) != len(exam):
+                raise ValueError(
+                    f"Student '{st.get('student_id', '?')}' has "
+                    f"{len(st['answers'])} answer(s) but the exam has "
+                    f"{len(exam)} question(s)."
+                )
+
         all_texts = list(refs)
         for st in students:
             all_texts.extend(st["answers"])
@@ -318,6 +551,11 @@ class BertGrader:
                 st["answers"], refs, questions, max_marks, with_feedback=False
             )
             out.append(grades_to_row(st["student_id"], grades))
+
+        # Persist the cross-encoder cache too, so re-grading the same class
+        # (or re-running a student) doesn't repeat the NLI forward passes.
+        if self.nli is not None:
+            self.nli.save_cache()
         return out
 
 

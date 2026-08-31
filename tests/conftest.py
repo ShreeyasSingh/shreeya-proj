@@ -18,6 +18,20 @@ def bert_scorer():
 
 
 @pytest.fixture(scope="session")
-def bert_grader(bert_scorer):
+def nli_scorer():
+    """One NliScorer per session — the cross-encoder load is the slow part."""
+    from src.entailment import NliScorer
+    return NliScorer()
+
+
+@pytest.fixture(scope="session")
+def bert_grader(bert_scorer, nli_scorer):
     from src.grader import BertGrader
-    return BertGrader(bert=bert_scorer)
+    return BertGrader(bert=bert_scorer, nli=nli_scorer)
+
+
+@pytest.fixture(scope="session")
+def similarity_only_grader(bert_scorer):
+    """Grader with the cross-encoder disabled, i.e. the offline fallback."""
+    from src.grader import BertGrader
+    return BertGrader(bert=bert_scorer, use_nli=False)

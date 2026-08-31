@@ -16,6 +16,10 @@ from src.evaluation import (
     rmse,
 )
 from src.grader import (
+    CALIBRATION_HIGH,
+    CALIBRATION_LOW,
+    MARK_BLEND_COSINE,
+    MARK_BLEND_COVERAGE,
     ComparisonGrader,
     blend_mark,
     calibrated_similarity_to_mark,
@@ -74,21 +78,51 @@ def test_similarity_to_mark_clamps():
 
 
 def test_calibrated_similarity_to_mark_window():
-    # Below low → 0; above high → full; midpoint of [0.2, 0.8] → half marks.
-    assert calibrated_similarity_to_mark(0.10, max_mark=5.0) == 0.0
-    assert calibrated_similarity_to_mark(0.80, max_mark=5.0) == 5.0
-    assert calibrated_similarity_to_mark(0.90, max_mark=5.0) == 5.0
-    assert calibrated_similarity_to_mark(0.50, max_mark=5.0) == pytest.approx(2.5)
+    # Expressed against the module constants rather than hardcoded numbers:
+    # the window is retuned as the grader is calibrated, and this test is
+    # about the *shape* of the mapping, not the current threshold values.
+    lo, hi = CALIBRATION_LOW, CALIBRATION_HIGH
+    mid = (lo + hi) / 2
+    assert calibrated_similarity_to_mark(lo - 0.05, max_mark=5.0) == 0.0
+    assert calibrated_similarity_to_mark(0.0, max_mark=5.0) == 0.0
+    assert calibrated_similarity_to_mark(hi, max_mark=5.0) == pytest.approx(5.0)
+    assert calibrated_similarity_to_mark(1.0, max_mark=5.0) == pytest.approx(5.0)
+    assert calibrated_similarity_to_mark(mid, max_mark=5.0) == pytest.approx(2.5)
+
+
+def test_calibration_window_rejects_topical_but_wrong_similarity():
+    """Regression: the window used to start at 0.20.
+
+    Measured SBERT cosine for *wrong but on-topic* answers sits around
+    0.55-0.90, so a 0.20 floor awarded most of the mark to anything that
+    merely shared the reference's subject matter. The floor must stay above
+    the level unrelated-but-same-topic text reaches.
+    """
+    assert CALIBRATION_LOW >= 0.40
 
 
 def test_blend_mark_weights():
     # Pure coverage weight: coverage=1 → full marks regardless of cosine.
     assert blend_mark(0.0, 1.0, max_mark=5.0, cosine_weight=0.0, coverage_weight=1.0) == 5.0
-    # Pure cosine weight with calibrated mid: sim=0.5 → fraction 0.5 → 2.5.
-    assert blend_mark(0.5, 0.0, max_mark=5.0, cosine_weight=1.0, coverage_weight=0.0) == pytest.approx(2.5)
-    # Default 40/60 blend of mid cosine (0.5) and full coverage (1.0):
-    # 0.4*0.5 + 0.6*1.0 = 0.8 → 4.0 / 5.
-    assert blend_mark(0.5, 1.0, max_mark=5.0) == pytest.approx(4.0)
+    # Pure cosine weight at the middle of the calibration window → half marks.
+    mid = (CALIBRATION_LOW + CALIBRATION_HIGH) / 2
+    assert blend_mark(
+        mid, 0.0, max_mark=5.0, cosine_weight=1.0, coverage_weight=0.0
+    ) == pytest.approx(2.5)
+    # Mid cosine + full coverage, default weights.
+    expected = (MARK_BLEND_COSINE * 0.5 + MARK_BLEND_COVERAGE * 1.0) / (
+        MARK_BLEND_COSINE + MARK_BLEND_COVERAGE
+    ) * 5.0
+    assert blend_mark(mid, 1.0, max_mark=5.0) == pytest.approx(expected)
+
+
+def test_coverage_dominates_the_blend():
+    """Coverage (cross-encoder) must outweigh cosine.
+
+    Cosine is the signal that cannot distinguish a correct paraphrase from a
+    wrong-but-topical answer, so it must never be the dominant term.
+    """
+    assert MARK_BLEND_COVERAGE > MARK_BLEND_COSINE * 3
 
 
 def test_all_metrics_keys():

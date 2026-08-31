@@ -2,16 +2,16 @@
 
 A teacher:
   1. Sets up an exam (questions + reference answers + max marks per question).
-  2. Grades student answers — one student at a time, or by bulk CSV upload.
+  2. Grades student answers, one student at a time.
   3. Reviews results, manually overrides if needed, and exports a graded CSV.
 
-All semantic scoring uses Sentence-BERT (`all-mpnet-base-v2`).
+Grading uses two BERT models: a Sentence-BERT bi-encoder for similarity and a
+cross-encoder fine-tuned on NLI for judging meaning (see ``src/grader.py``).
 """
 
 from __future__ import annotations
 
 import io
-import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.bert_model import BertScorer
+from src.entailment import NliScorer
 from src.feedback import feedback_summary
 from src.grader import (
     BertGrader,
@@ -40,15 +41,32 @@ st.set_page_config(
 )
 
 
-@st.cache_resource(show_spinner="Loading BERT model (first run downloads ~440MB)...")
+@st.cache_resource(show_spinner="Loading BERT bi-encoder (first run downloads ~440MB)...")
 def _load_bert_scorer() -> BertScorer:
     """Cache only the heavy model load. The grader itself is re-built every
     render so edits to grading logic take effect without a server restart."""
     return BertScorer()
 
 
+@st.cache_resource(
+    show_spinner="Loading BERT cross-encoder for meaning checks (first run downloads ~370MB)..."
+)
+def _load_nli_scorer() -> NliScorer:
+    """The cross-encoder that judges *meaning* rather than word overlap.
+
+    Loaded separately from the bi-encoder so that if it is unavailable (no
+    network on first run) the app still starts and falls back to
+    similarity-only grading.
+    """
+    scorer = NliScorer()
+    # Touch `available` here so the download happens inside this spinner
+    # rather than during the first grading click.
+    scorer.available
+    return scorer
+
+
 def load_grader() -> BertGrader:
-    return BertGrader(bert=_load_bert_scorer())
+    return BertGrader(bert=_load_bert_scorer(), nli=_load_nli_scorer())
 
 
 DEFAULT_MAX_MARK = 5.0
@@ -75,6 +93,25 @@ def reset_all() -> None:
     init_state()
 
 
+def _upsert_graded_rows(existing: list[dict], new_rows: list[dict]) -> list[dict]:
+    """Merge ``new_rows`` into ``existing`` by student_id.
+
+    A row with a student_id already present is replaced in place; anything
+    new is appended. Order of ``existing`` is preserved, so re-grading a
+    student updates their row rather than adding a duplicate.
+    """
+    result = list(existing)
+    index_by_id = {r.get(COL_STUDENT_ID): i for i, r in enumerate(result)}
+    for row in new_rows:
+        sid = row.get(COL_STUDENT_ID)
+        if sid in index_by_id:
+            result[index_by_id[sid]] = row
+        else:
+            index_by_id[sid] = len(result)
+            result.append(row)
+    return result
+
+
 def sidebar() -> None:
     with st.sidebar:
         st.markdown("## :mortar_board: Short Answer Grader")
@@ -87,45 +124,15 @@ def sidebar() -> None:
         st.write(f"- Students graded: **{len(st.session_state.graded_students)}**")
 
         st.markdown("---")
-        st.markdown("### Save / Load")
-
-        if st.session_state.questions:
-            exam_json = json.dumps(
-                {
-                    "exam_name": st.session_state.exam_name,
-                    "questions": st.session_state.questions,
-                },
-                indent=2,
-            )
-            st.download_button(
-                "Download exam (.json)",
-                data=exam_json,
-                file_name=f"{st.session_state.exam_name}.json",
-                mime="application/json",
-            )
-
-        loaded = st.file_uploader(
-            "Load exam (.json)", type=["json"], key="exam_uploader"
-        )
-        if loaded is not None:
-            try:
-                payload = json.loads(loaded.read().decode("utf-8"))
-                st.session_state.exam_name = payload.get("exam_name", "Loaded Exam")
-                st.session_state.questions = payload.get("questions", [])
-                st.success(
-                    f"Loaded {len(st.session_state.questions)} questions from "
-                    f"{loaded.name}"
-                )
-            except Exception as e:
-                st.error(f"Could not parse exam: {e}")
-
-        st.markdown("---")
         if st.button(":red[Reset everything]"):
             reset_all()
             st.rerun()
 
         st.markdown("---")
-        st.caption(":gear: Grader v2 — coverage-weighted (40% cosine + 60% concepts)")
+        st.caption(
+            ":gear: Grader v3 — BERT bi-encoder (similarity) + BERT "
+            "cross-encoder (meaning & contradiction)"
+        )
 
 
 def setup_tab() -> None:
@@ -234,31 +241,44 @@ def grade_tab(grader: BertGrader) -> None:
         )
         return
 
-    with st.expander(":bulb: How the grader decides marks", expanded=False):
-        st.markdown(
-            "- A grade is the cosine similarity between BERT embeddings of "
-            "the student answer and the reference, mapped to the question's "
-            "max mark.\n"
-            "- The grader is **most reliable** when an answer is clearly "
-            "right (very similar) or clearly wrong (very different).\n"
-            "- For answers in the middle (similarity 35–70%), the grader "
-            "flags **:warning: Review** so you can spot-check before "
-            "publishing marks. SBERT cosine similarity cannot reliably "
-            "distinguish 'wrong answer that uses correct vocabulary' from "
-            "'correct paraphrase that uses different words' — so always "
-            "review borderline cases."
+    if not grader.nli_available:
+        st.warning(
+            ":warning: **Meaning checks are unavailable** — the BERT "
+            "cross-encoder could not be loaded (usually no internet on first "
+            "run). Grading has fallen back to similarity only, which cannot "
+            "tell a correct paraphrase apart from a wrong answer that reuses "
+            "the reference's wording. **Review every mark**, then restart the "
+            "app with a connection to enable full grading."
         )
 
-    mode = st.radio(
-        "Grading mode",
-        options=["Single student", "Bulk upload (CSV)"],
-        horizontal=True,
-    )
+    with st.expander(":bulb: How the grader decides marks", expanded=False):
+        st.markdown(
+            "Each answer is read by **two BERT models**:\n\n"
+            "1. **Bi-encoder (Sentence-BERT)** — measures how close the "
+            "answer is to the reference in wording and topic.\n"
+            "2. **Cross-encoder (NLI)** — reads the answer and the reference "
+            "*together* and judges whether the answer actually **states** "
+            "each part of the reference, and whether it **contradicts** it.\n\n"
+            "The mark is driven mainly by the second model. Similarity alone "
+            "is not enough to grade with: measured on this project's "
+            "benchmark, *\"a function **never** calls itself\"* scores **0.89** "
+            "similarity against *\"a function calls itself\"* — higher than a "
+            "correct paraphrase scores (0.66) — because it copies the wording "
+            "and only flips the meaning. So the grader also checks:\n\n"
+            "- **Contradiction** — an answer asserting the opposite of the "
+            "reference scores 0 and is flagged for review.\n"
+            "- **Concept coverage** — the reference is split into its "
+            "separate claims, and each is checked individually, so an answer "
+            "covering half of a two-part reference earns roughly half marks.\n"
+            "- **Keyword soup** — an answer that is just the reference's "
+            "keywords with the grammar removed earns nothing, because it "
+            "asserts nothing.\n\n"
+            "Answers that land mid-range are still flagged "
+            "**:warning: Review** — please spot-check those before "
+            "publishing marks."
+        )
 
-    if mode == "Single student":
-        _grade_single(grader)
-    else:
-        _grade_bulk(grader)
+    _grade_single(grader)
 
 
 def _grade_single(grader: BertGrader) -> None:
@@ -299,18 +319,9 @@ def _grade_single(grader: BertGrader) -> None:
             "grades": grades,
         }
         row = grades_to_row(student_id, grades)
-        existing = next(
-            (
-                i
-                for i, r in enumerate(st.session_state.graded_students)
-                if r.get(COL_STUDENT_ID) == student_id
-            ),
-            None,
+        st.session_state.graded_students = _upsert_graded_rows(
+            st.session_state.graded_students, [row]
         )
-        if existing is not None:
-            st.session_state.graded_students[existing] = row
-        else:
-            st.session_state.graded_students.append(row)
 
     last = st.session_state.last_single_result
     if last:
@@ -331,22 +342,51 @@ def _render_single_result(student_id: str, grades) -> None:
 
     for i, g in enumerate(grades):
         review_tag = "  :warning: review" if g.needs_review else ""
+        contra_tag = "  :no_entry: contradicts reference" if g.contradicted else ""
         with st.expander(
             f"Q{i + 1}. {g.question or '(no question text)'}  —  "
             f"**{g.mark:.2f} / {g.max_mark:.0f}**  "
-            f"({g.similarity * 100:.0f}% match){review_tag}",
+            f"({g.coverage * 100:.0f}% of reference stated)"
+            f"{contra_tag}{review_tag}",
             expanded=(i == 0),
         ):
             st.markdown(f"**Reference answer:** {g.reference_answer}")
             st.markdown(f"**Student answer:** {g.student_answer or '_(empty)_'}")
+
+            if g.contradicted:
+                st.error(
+                    ":no_entry: This answer **contradicts** the reference — it "
+                    "asserts the opposite of what the model answer says, so it "
+                    "scores 0. Contradictions are always worth a quick check."
+                )
+
+            # Similarity is shown as a secondary diagnostic only. It is the
+            # signal that used to drive the mark and it is exactly the one
+            # that rates confidently-wrong answers highly, so presenting it
+            # as "% match" next to the grade would mislead the teacher.
+            st.caption(
+                f"Wording similarity: {g.similarity * 100:.0f}% "
+                f"(diagnostic only — a wrong answer that copies the "
+                f"reference's phrasing can score high here)"
+            )
+
             if g.feedback:
                 st.markdown(f"**Feedback:** {feedback_summary(g.feedback)}")
                 fb_df = pd.DataFrame(
                     [
                         {
                             "Concept (from reference)": f.concept,
-                            "Match %": round(f.similarity * 100, 1),
-                            "Covered?": ":white_check_mark:" if f.covered else ":x:",
+                            "Stated by student?": (
+                                ":no_entry: contradicted"
+                                if f.contradicted
+                                else (
+                                    ":white_check_mark: yes"
+                                    if f.covered
+                                    else ":x: no"
+                                )
+                            ),
+                            "Confidence %": round(f.score * 100, 1),
+                            "Wording sim %": round(f.similarity * 100, 1),
                         }
                         for f in g.feedback
                     ]
@@ -354,75 +394,6 @@ def _render_single_result(student_id: str, grades) -> None:
                 st.dataframe(
                     fb_df, hide_index=True, use_container_width=True
                 )
-
-
-def _csv_template_for_current_exam() -> str:
-    n = len(st.session_state.questions)
-    cols = ["student_id"] + [f"q{i + 1}" for i in range(n)]
-    sample = ["EXAMPLE-001"] + [
-        "(student's answer to this question)" for _ in range(n)
-    ]
-    df = pd.DataFrame([sample], columns=cols)
-    return df.to_csv(index=False)
-
-
-def _grade_bulk(grader: BertGrader) -> None:
-    n_q = len(st.session_state.questions)
-    st.markdown(
-        f"Upload a CSV with one row per student. The expected columns are "
-        f"`student_id, q1, q2, ..., q{n_q}` — one column per exam question, "
-        f"in order."
-    )
-
-    st.download_button(
-        ":arrow_down_small: Download CSV template",
-        data=_csv_template_for_current_exam(),
-        file_name="grading_template.csv",
-        mime="text/csv",
-    )
-
-    uploaded = st.file_uploader(
-        "Upload student answers CSV",
-        type=["csv"],
-        key="bulk_uploader",
-    )
-    if uploaded is None:
-        return
-
-    try:
-        df = pd.read_csv(uploaded)
-    except Exception as e:
-        st.error(f"Could not read CSV: {e}")
-        return
-
-    expected_cols = ["student_id"] + [f"q{i + 1}" for i in range(n_q)]
-    missing = [c for c in expected_cols if c not in df.columns]
-    if missing:
-        st.error(
-            f"Uploaded CSV is missing required columns: {missing}.  "
-            f"Expected: {expected_cols}"
-        )
-        return
-
-    st.write(f"Loaded **{len(df)}** students. Preview:")
-    st.dataframe(df[expected_cols].head(8), hide_index=True, use_container_width=True)
-
-    if st.button(":bar_chart: Grade all", type="primary"):
-        students = []
-        for _, row in df.iterrows():
-            students.append(
-                {
-                    "student_id": str(row["student_id"]),
-                    "answers": [
-                        str(row[f"q{i + 1}"]) if pd.notna(row[f"q{i + 1}"]) else ""
-                        for i in range(n_q)
-                    ],
-                }
-            )
-        with st.spinner(f"Grading {len(students)} students..."):
-            results = grader.grade_class(students, st.session_state.questions)
-        st.session_state.graded_students = results
-        st.success(f"Graded {len(results)} students. See **Results** tab.")
 
 
 def results_tab() -> None:
@@ -448,15 +419,23 @@ def results_tab() -> None:
         "in the editable table, then export."
     )
 
-    mark_cols = [c for c in df.columns if c.endswith("_mark") and c != COL_TOTAL_MAX]
-    extras = [c for c in [COL_TOTAL_MAX, COL_PERCENTAGE, COL_NEEDS_REVIEW] if c in df.columns]
+    # Per-question marks are editable; total_mark/total_max/percentage are
+    # derived (recomputed below from the per-question marks) so they must be
+    # disabled in the editor — otherwise a teacher can type into total_mark
+    # and have their edit silently discarded a moment later.
+    mark_cols = [c for c in df.columns if c.endswith("_mark") and c != COL_TOTAL_MARK]
+    extras = [
+        c
+        for c in [COL_TOTAL_MARK, COL_TOTAL_MAX, COL_PERCENTAGE, COL_NEEDS_REVIEW]
+        if c in df.columns
+    ]
     edit_cols = [COL_STUDENT_ID] + mark_cols + extras
 
     edited = st.data_editor(
         df[edit_cols],
         hide_index=True,
         use_container_width=True,
-        disabled=[COL_STUDENT_ID, COL_TOTAL_MAX, COL_PERCENTAGE, COL_NEEDS_REVIEW],
+        disabled=[COL_STUDENT_ID] + extras,
         key="results_editor",
     )
 
@@ -465,8 +444,8 @@ def results_tab() -> None:
         if flagged:
             st.caption(
                 f":warning: {flagged} student(s) have at least one question "
-                f"the grader flagged for **manual review** (similarity in the "
-                f"35–70% band — neither clearly right nor clearly wrong)."
+                f"flagged for **manual review** — the mark landed mid-range, "
+                f"or the answer contradicts the reference."
             )
 
     per_q_cols = [c for c in mark_cols if c != COL_TOTAL_MARK]

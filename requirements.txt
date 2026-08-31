@@ -1,4 +1,9 @@
 sentence-transformers==2.7.0
+# Used directly for the NLI cross-encoder (sentence_transformers.CrossEncoder).
+# Pinned loosely and listed explicitly because the grader now depends on it
+# rather than only receiving it transitively.
+transformers>=4.36.0
+torch>=2.0.0
 scikit-learn>=1.3.0
 pandas>=2.0.0
 numpy>=1.24.0
