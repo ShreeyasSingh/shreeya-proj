@@ -21,6 +21,15 @@ lets the teacher export a graded CSV.
 - **Grade students** — paste a student's answer and get a mark per question
   with concept-level feedback (which parts of the reference they covered vs
   missed). Re-grading a student updates their existing row.
+- **Bulk upload (CSV)** — grade a whole class at once from a CSV with columns
+  `student_id, q1, q2, ...` (a template is downloadable in the app). Every
+  answer goes through the same meaning-based grader as single-student mode,
+  so a student gets the identical mark either way.
+- **Student feedback** — every answer gets a verdict (Correct / Partially
+  correct / Incorrect / No answer) and a short written note: what the student
+  got right, which points they missed, and anything they contradicted or just
+  listed as keywords. Shown after grading, in the Results tab (per student),
+  and included in the exported CSV (`qN_result`, `qN_feedback`).
 - **Class analytics** — class average, per-question difficulty, manual mark
   override, exportable results.
 
@@ -186,8 +195,9 @@ streamlit run app/streamlit_app.py
 A browser tab opens with three tabs:
 
 1. **Setup** — add questions and reference answers.
-2. **Grade** — enter a student's name and answers, one student at a time.
-   Grading the same name again updates that student's row.
+2. **Grade** — enter one student's name and answers, or switch to
+   **Bulk upload (CSV)** to grade a whole class from a file. Grading the same
+   student ID again updates that student's row.
 3. **Results** — class table (editable for manual overrides), per-question
    stats, export CSV.
 

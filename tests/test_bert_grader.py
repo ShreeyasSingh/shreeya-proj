@@ -41,6 +41,65 @@ def test_split_into_concepts_merges_short_leadin_fragment():
     assert any("base case" in c for c in out)
 
 
+def test_reference_concepts_resolve_leading_pronouns():
+    """'It requires a base case' loses its subject once split off; NLI can't
+    judge it, so a student who stated it was scored as missing it."""
+    ref = (
+        "Recursion is when a function calls itself to solve a smaller "
+        "instance of the same problem. It requires a base case to stop."
+    )
+    out = split_into_concepts(ref, complete_sentences=True)
+    assert out == [
+        "Recursion is when a function calls itself",
+        "Recursion is used to solve a smaller instance of the same problem",
+        "Recursion requires a base case to stop",
+    ]
+
+
+def test_reference_concepts_keep_adjective_lists_together():
+    ref = (
+        "Transmission Control Protocol is a reliable, connection-oriented "
+        "protocol used in computer networking. It provides ordered delivery."
+    )
+    out = split_into_concepts(ref, complete_sentences=True)
+    assert out[0].startswith("Transmission Control Protocol is a reliable, connection-oriented")
+    assert out[1] == "Transmission Control Protocol provides ordered delivery"
+
+
+def test_reference_concepts_give_split_clauses_a_subject():
+    ref = "The mitochondria is the powerhouse of the cell, producing ATP through cellular respiration."
+    assert split_into_concepts(ref, complete_sentences=True) == [
+        "The mitochondria is the powerhouse of the cell",
+        "The mitochondria is producing ATP through cellular respiration",
+    ]
+
+
+def test_subject_comes_from_the_question_topic():
+    """For "What does TCP stand for?" the reference's own subject is the
+    answer; the question's topic is used instead so it isn't written into
+    every concept."""
+    ref = "Transmission Control Protocol is a networking protocol. It provides ordered delivery."
+    out = split_into_concepts(ref, complete_sentences=True, question="What does TCP stand for?")
+    assert out == [
+        "Transmission Control Protocol is a networking protocol",
+        "TCP provides ordered delivery",
+    ]
+    ref = "The mitochondria is the powerhouse of the cell. It produces ATP."
+    out = split_into_concepts(
+        ref, complete_sentences=True, question="What is the function of the mitochondria?"
+    )
+    assert out[1] == "The mitochondria produces ATP"
+
+
+def test_student_text_is_never_rewritten():
+    """Student answers are split with the default, which leaves text as written."""
+    text = "Recursion is when a function calls itself. It needs a base case."
+    assert split_into_concepts(text) == [
+        "Recursion is when a function calls itself",
+        "It needs a base case",
+    ]
+
+
 def test_feedback_summary_with_no_concepts():
     assert feedback_summary([]) == "No concepts to evaluate."
 

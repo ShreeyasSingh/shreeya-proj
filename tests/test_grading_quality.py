@@ -389,3 +389,71 @@ def test_similarity_only_fallback_still_grades(similarity_only_grader):
     )
     assert 0.0 <= grade.mark <= 5.0
     assert not grade.graded_with_nli
+
+
+@pytest.mark.slow
+def test_bulk_csv_grading_matches_single_student_grading(bert_grader):
+    """Bulk upload must grade by meaning exactly like single-student mode.
+
+    Every benchmark answer (correct, partial, vague, contradictory,
+    keyword soup) is graded both ways and the marks must be identical, so
+    the CSV path can never fall back to word-overlap scoring.
+    """
+    from src.grader import q_mark_col
+
+    exam = [{"question": q, "reference": r, "max_mark": 5.0} for q, r, _, _ in ALL_CASES]
+    student = {"student_id": "BULK", "answers": [a for _, _, a, _ in ALL_CASES]}
+    (row,) = bert_grader.grade_class([student], exam)
+
+    for i, (q, r, a, band) in enumerate(ALL_CASES):
+        single = bert_grader.grade_question(a, r, q, 5.0, with_feedback=True)
+        assert row[q_mark_col(i)] == round(single.mark, 2), (
+            f"bulk and single marks differ for {a!r}"
+        )
+        if band == ZERO:
+            assert row[q_mark_col(i)] <= 0.2 * 5.0, f"wrong answer got credit in bulk: {a!r}"
+
+
+@pytest.mark.slow
+def test_paraphrase_gets_credit_for_every_point_it_states(bert_grader):
+    """A correct answer in the student's own words must not lose points the
+    reference phrased with a pronoun or a split-off clause. Before reference
+    concepts were made complete sentences, this answer scored 0.03 on the
+    base-case point it clearly states, and 2.58/5 overall."""
+    ref = (
+        "Recursion is when a function calls itself to solve a smaller "
+        "instance of the same problem. It requires a base case to stop."
+    )
+    answer = (
+        "A function that invokes itself with a smaller input each time until "
+        "it reaches a base case where it stops."
+    )
+    g = bert_grader.grade_question(answer, ref, "What is recursion?", 5.0)
+    assert all(f.covered for f in g.feedback), [
+        (f.concept, round(f.score, 3)) for f in g.feedback
+    ]
+    assert g.mark >= 4.0, g.mark
+
+
+@pytest.mark.slow
+def test_correct_paraphrase_scores_like_a_near_copy(bert_grader):
+    """Points the model is confident were stated count fully, so a correct
+    answer in the student's own words isn't marked down just because the
+    model is slightly less sure of a paraphrase than of a near-copy."""
+    q = "What is recursion?"
+    ref = (
+        "Recursion is when a function calls itself to solve a smaller "
+        "instance of the same problem. It requires a base case to stop."
+    )
+    near_copy = (
+        "Recursion is when a function calls itself on a smaller version of "
+        "the same problem. It needs a base case so that it stops."
+    )
+    paraphrase = (
+        "A function that invokes itself with a smaller input each time until "
+        "it reaches a base case where it stops."
+    )
+    a = bert_grader.grade_question(near_copy, ref, q, 5.0).mark
+    b = bert_grader.grade_question(paraphrase, ref, q, 5.0).mark
+    assert b >= 4.5, b
+    assert a - b <= 0.3, (a, b)
