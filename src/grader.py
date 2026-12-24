@@ -83,6 +83,21 @@ CONTRADICTION_CONCEPT_SIMILARITY_GATE = 0.5
 # that does the job.
 MIN_COVERAGE_FOR_CREDIT = 0.20
 
+# A point the cross-encoder is this confident the student stated counts as
+# fully stated. Without it, a correct answer in the student's own words lost
+# marks only because the model is a little less sure of a paraphrase than of
+# a near-copy (0.85 vs 0.93 on the same point), which penalised the very
+# answers BERT-based grading exists to reward. Only the meaning (NLI) score
+# is rounded up, never cosine. Wrong answers are still zeroed by the
+# contradiction, keyword-soup and coverage checks below: on the benchmark
+# the highest mark any wrong answer gets is 0.40/5, with or without this.
+FULL_CREDIT_CONFIDENCE = 0.80
+
+
+def _point_credit(score: float) -> float:
+    """Credit for one point: full above FULL_CREDIT_CONFIDENCE, else as scored."""
+    return 1.0 if score >= FULL_CREDIT_CONFIDENCE else float(score)
+
 # ...unless the student clearly stated at least one concept. On a long
 # reference, mean coverage is low by construction for an answer that only
 # addresses part of it, and the floor would then flatten a genuinely partial
@@ -140,6 +155,14 @@ def q_mark_col(i: int) -> str:
 
 def q_similarity_col(i: int) -> str:
     return f"q{i + 1}_similarity"
+
+
+def q_result_col(i: int) -> str:
+    return f"q{i + 1}_result"
+
+
+def q_feedback_col(i: int) -> str:
+    return f"q{i + 1}_feedback"
 
 
 def needs_review(similarity: float) -> bool:
@@ -229,6 +252,8 @@ class QuestionGrade:
     coverage: float = 0.0
     contradiction: float = 0.0
     graded_with_nli: bool = False
+    # structure_confidence: ~1.0 for prose, toward 0 for keyword soup.
+    structure: float = 1.0
 
     @property
     def contradicted(self) -> bool:
@@ -261,6 +286,8 @@ def grades_to_row(student_id: str, grades: list[QuestionGrade]) -> dict:
     Used by both the bulk grader and the single-student UI path so the
     schema stays consistent.
     """
+    from .student_feedback import verdict, written_feedback
+
     row: dict = {COL_STUDENT_ID: student_id}
     total = 0.0
     total_max = 0.0
@@ -268,6 +295,8 @@ def grades_to_row(student_id: str, grades: list[QuestionGrade]) -> dict:
     for i, g in enumerate(grades):
         row[q_mark_col(i)] = round(g.mark, 2)
         row[q_similarity_col(i)] = round(g.similarity, 4)
+        row[q_result_col(i)] = verdict(g)
+        row[q_feedback_col(i)] = written_feedback(g)
         if g.needs_review:
             review_count += 1
         total += g.mark
@@ -338,7 +367,9 @@ class BertGrader:
         # Always compute concept coverage — the mark blends cosine + coverage,
         # so coverage is needed even when the UI doesn't display the breakdown.
         from .feedback import split_into_concepts
-        concepts = split_into_concepts(reference_answer)
+        concepts = split_into_concepts(
+            reference_answer, complete_sentences=True, question=question
+        )
         self.bert.encode([student_answer, reference_answer] + concepts)
 
         sim = self.bert.score(student_answer, reference_answer)
@@ -357,7 +388,12 @@ class BertGrader:
         # flip: any topical answer tripped the threshold and instantly
         # banked full coverage.
         if fb:
-            coverage = sum(f.score for f in fb) / len(fb)
+            if use_nli:
+                coverage = sum(_point_credit(f.score) for f in fb) / len(fb)
+            else:
+                # Similarity-only fallback: no meaning check to trust, so no
+                # rounding up.
+                coverage = sum(f.score for f in fb) / len(fb)
             if use_nli and len(fb) <= MAX_CONCEPTS_FOR_WHOLE_REFERENCE_FALLBACK:
                 # Splitting a *short* reference into clauses can produce
                 # concepts that restate each other ("is the powerhouse of the
@@ -377,7 +413,7 @@ class BertGrader:
                     question_conditioned(question, student_answer),
                     reference_answer,
                 ).entailment
-                coverage = max(coverage, float(whole))
+                coverage = max(coverage, _point_credit(float(whole)))
             # Weights passed explicitly (rather than relying on blend_mark's
             # defaults, which bind at import time) so the tuning script can
             # sweep them by patching the module constants.
@@ -462,7 +498,8 @@ class BertGrader:
         # Keyword soup: the reference's content words with the grammar
         # stripped out. It scores high cosine and can even read as
         # entailment, because every right word is present.
-        mark *= structure_confidence(student_answer, reference_answer)
+        structure = structure_confidence(student_answer, reference_answer)
+        mark *= structure
 
         # The student asserted essentially none of the reference. Whatever
         # similarity the wording has is topical coincidence, not partial
@@ -491,6 +528,7 @@ class BertGrader:
             coverage=coverage,
             contradiction=contradiction,
             graded_with_nli=use_nli,
+            structure=structure,
         )
 
     def grade_exam(
@@ -547,8 +585,10 @@ class BertGrader:
 
         out = []
         for st in students:
+            # with_feedback=True only keeps the per-point breakdown (it is
+            # computed either way) so each row carries written feedback.
             grades = self.grade_exam(
-                st["answers"], refs, questions, max_marks, with_feedback=False
+                st["answers"], refs, questions, max_marks, with_feedback=True
             )
             out.append(grades_to_row(st["student_id"], grades))
 

@@ -279,8 +279,100 @@ class ConceptFeedback:
         return self.contradiction >= CONTRADICTION_THRESHOLD
 
 
-def _sub_split_clauses(sentence: str) -> list[str]:
-    """Split one long sentence into at most two propositions."""
+# The definition's subject, read off the reference's first sentence:
+# "Recursion is when..." -> "Recursion". Used to turn pronoun-led and
+# subjectless concepts back into complete sentences (see `_complete_concept`).
+_SUBJECT_RE = re.compile(
+    r"^\s*(.+?)\s+(?:is|are|was|were|stands for|refers to|means|describes)\b",
+    re.IGNORECASE,
+)
+_MAX_SUBJECT_WORDS = 6
+_LEADING_PRONOUN_RE = re.compile(r"^(it|this|they|these|that)\b", re.IGNORECASE)
+_LEADING_POSSESSIVE_RE = re.compile(r"^its\b", re.IGNORECASE)
+# "a reliable, connection-oriented protocol": a comma between two adjectives
+# of one noun phrase, not a boundary between two claims.
+# Only right after a copula + article ("is a reliable,"), so "the powerhouse
+# of the cell, producing ATP..." still splits into two claims.
+_ADJECTIVE_LIST_COMMA_RE = re.compile(
+    r"\b(?:is|are|was|were)\s+(?:a|an|the)\s+[\w-]+$", re.IGNORECASE
+)
+
+
+_QUESTION_TOPIC_RES = (
+    re.compile(r"^\s*what\s+(?:does|do)\s+(.+?)\s+(?:stand for|mean|do)\s*\??\s*$", re.I),
+    re.compile(r"^\s*(?:what|who)\s+(?:is|are|was|were)\s+(?:an?\s+|the\s+)?(.+?)\s*\??\s*$", re.I),
+    re.compile(r"^\s*(?:define|explain|describe)\s+(?:an?\s+|the\s+)?(.+?)\s*[.?]?\s*$", re.I),
+)
+
+
+# "the function of the mitochondria" -> "the mitochondria"
+_TOPIC_LEADIN_RE = re.compile(
+    r"^(?:the\s+)?(?:main\s+)?(?:function|role|purpose|meaning|definition|"
+    r"process|concept|use)\s+of\s+",
+    re.I,
+)
+
+
+def _question_topic(question: str) -> str | None:
+    """The thing a question asks about: "What does TCP stand for?" -> "TCP".
+
+    Preferred over the reference's own subject. For "What does TCP stand
+    for?" the reference begins "Transmission Control Protocol is...", so its
+    subject is the *answer*; writing that into every concept let the NLI
+    model, seeing the question in the premise, treat a vague "It is used in
+    computers" as entailing them (0.95 vs 0.001 with "TCP").
+    """
+    for rx in _QUESTION_TOPIC_RES:
+        m = rx.match(question or "")
+        if m:
+            topic = _TOPIC_LEADIN_RE.sub("", m.group(1)).strip(" ,")
+            if 0 < len(topic.split()) <= _MAX_SUBJECT_WORDS:
+                return topic
+    return None
+
+
+def _reference_subject(text: str) -> str | None:
+    """The thing a reference answer defines, or None if it can't be read off."""
+    first = _SENT_SPLIT_RE.split(text.strip(), maxsplit=1)[0]
+    m = _SUBJECT_RE.match(first)
+    if not m:
+        return None
+    subject = m.group(1).strip(" ,")
+    words = subject.split()
+    if not words or len(words) > _MAX_SUBJECT_WORDS:
+        return None
+    if _LEADING_PRONOUN_RE.match(subject) or _LEADING_POSSESSIVE_RE.match(subject):
+        return None
+    return subject
+
+
+def _complete_concept(concept: str, subject: str | None) -> str:
+    """Replace a leading pronoun with the reference's subject.
+
+    Once a reference is split up, "It requires a base case to stop" has lost
+    the sentence that said what "It" is, and the NLI model can no longer
+    judge it: a student who wrote "...until it reaches a base case where it
+    stops" scored 0.03 entailment against it, but 0.96 against "Recursion
+    requires a base case to stop".
+    """
+    if not subject:
+        return concept
+    if _LEADING_POSSESSIVE_RE.match(concept):
+        return _LEADING_POSSESSIVE_RE.sub(f"{subject}'s", concept, count=1)
+    if _LEADING_PRONOUN_RE.match(concept):
+        return _LEADING_PRONOUN_RE.sub(subject, concept, count=1)
+    return concept
+
+
+def _sub_split_clauses(sentence: str, subject: str | None = None) -> list[str]:
+    """Split one long sentence into at most two propositions.
+
+    With ``subject`` given, each half is kept a complete sentence the NLI
+    model can judge on its own: a purpose clause cut at " to " gets the
+    subject back ("solve a smaller instance..." becomes "Recursion is used to
+    solve a smaller instance..."), and a comma inside an adjective list is
+    not treated as a clause boundary.
+    """
     if len(sentence.split()) < _MIN_WORDS_TO_SUBSPLIT:
         return [sentence]
     lowered = sentence.lower()
@@ -290,15 +382,30 @@ def _sub_split_clauses(sentence: str) -> list[str]:
             continue
         left = sentence[:idx].strip(" .;,")
         right = sentence[idx + len(marker) :].strip(" .;,")
+        if subject and marker == ", " and _ADJECTIVE_LIST_COMMA_RE.search(left):
+            continue
         if (
             len(left.split()) >= _MIN_CLAUSE_WORDS
             and len(right.split()) >= _MIN_CLAUSE_WORDS
         ):
+            if subject:
+                if marker == " to ":
+                    right = f"{subject} is used to {right}"
+                elif re.match(r"[a-z]+ing\b", right):
+                    # "..., producing ATP" -> "The mitochondria is producing ATP"
+                    right = f"{subject} is {right}"
+                else:
+                    right = _complete_concept(right, subject)
             return [left, right]
     return [sentence]
 
 
-def split_into_concepts(text: str, min_words: int = 3) -> list[str]:
+def split_into_concepts(
+    text: str,
+    min_words: int = 3,
+    complete_sentences: bool = False,
+    question: str = "",
+) -> list[str]:
     """Split a reference answer into 'concepts' (sentences / clauses).
 
     Fragments shorter than ``min_words`` are merged *forward* into the next
@@ -316,6 +423,16 @@ def split_into_concepts(text: str, min_words: int = 3) -> list[str]:
     Long sentences are then sub-split into separate propositions so that a
     student who states half of a two-part reference receives roughly half
     credit rather than an all-or-nothing score.
+
+    ``complete_sentences=True`` (used for reference answers) makes every
+    concept a standalone sentence: leading pronouns are replaced with the
+    subject the reference defines, and clauses split off a longer sentence
+    keep that subject. Without it, NLI is asked to judge fragments like "It
+    requires a base case to stop" or "solve a smaller instance of the same
+    problem", and under-credits students who stated them correctly. Student
+    answers are split with the default so their text is never rewritten.
+    The subject is the question's topic when ``question`` names one, else
+    the subject of the reference's first sentence.
     """
     if not text:
         return []
@@ -337,10 +454,14 @@ def split_into_concepts(text: str, min_words: int = 3) -> list[str]:
     if not sentences and text.strip():
         sentences = [text.strip()]
 
+    subject = None
+    if complete_sentences:
+        subject = _question_topic(question) or _reference_subject(text)
     out: list[str] = []
     for sentence in sentences:
-        out.extend(_sub_split_clauses(sentence))
-    return out
+        sentence = _complete_concept(sentence, subject)
+        out.extend(_sub_split_clauses(sentence, subject))
+    return [c[0].upper() + c[1:] for c in out] if subject else out
 
 
 def concept_feedback(
@@ -368,7 +489,9 @@ def concept_feedback(
     cosine (unchanged meaning), while ``score`` carries the blended value the
     mark is actually computed from.
     """
-    concepts = split_into_concepts(reference_answer)
+    concepts = split_into_concepts(
+        reference_answer, complete_sentences=True, question=question
+    )
     if not concepts or not student_answer.strip():
         return []
 

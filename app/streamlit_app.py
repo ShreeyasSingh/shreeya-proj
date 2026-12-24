@@ -2,7 +2,9 @@
 
 A teacher:
   1. Sets up an exam (questions + reference answers + max marks per question).
-  2. Grades student answers, one student at a time.
+  2. Grades student answers — one student at a time, or a whole class at
+     once by uploading a CSV. Both paths use the same grader, so a student
+     gets the same mark either way.
   3. Reviews results, manually overrides if needed, and exports a graded CSV.
 
 Grading uses two BERT models: a Sentence-BERT bi-encoder for similarity and a
@@ -24,6 +26,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.bert_model import BertScorer
 from src.entailment import NliScorer
 from src.feedback import feedback_summary
+from src.student_feedback import (
+    VERDICT_CORRECT,
+    VERDICT_PARTIAL,
+    verdict,
+    written_feedback,
+)
 from src.grader import (
     BertGrader,
     COL_NEEDS_REVIEW,
@@ -61,7 +69,7 @@ def _load_nli_scorer() -> NliScorer:
     scorer = NliScorer()
     # Touch `available` here so the download happens inside this spinner
     # rather than during the first grading click.
-    scorer.available
+    _ = scorer.available
     return scorer
 
 
@@ -150,8 +158,7 @@ def setup_tab() -> None:
 
     if not st.session_state.questions:
         st.info(
-            "No questions yet. Click **Add question** below, or load a saved "
-            "exam from the sidebar."
+            "No questions yet. Click **Add question** below."
         )
 
     to_delete: list[int] = []
@@ -278,7 +285,16 @@ def grade_tab(grader: BertGrader) -> None:
             "publishing marks."
         )
 
-    _grade_single(grader)
+    mode = st.radio(
+        "Grading mode",
+        options=["Single student", "Bulk upload (CSV)"],
+        horizontal=True,
+    )
+
+    if mode == "Single student":
+        _grade_single(grader)
+    else:
+        _grade_bulk(grader)
 
 
 def _grade_single(grader: BertGrader) -> None:
@@ -352,6 +368,7 @@ def _render_single_result(student_id: str, grades) -> None:
         ):
             st.markdown(f"**Reference answer:** {g.reference_answer}")
             st.markdown(f"**Student answer:** {g.student_answer or '_(empty)_'}")
+            _show_feedback(verdict(g), written_feedback(g))
 
             if g.contradicted:
                 st.error(
@@ -371,7 +388,7 @@ def _render_single_result(student_id: str, grades) -> None:
             )
 
             if g.feedback:
-                st.markdown(f"**Feedback:** {feedback_summary(g.feedback)}")
+                st.markdown(f"**Point by point:** {feedback_summary(g.feedback)}")
                 fb_df = pd.DataFrame(
                     [
                         {
@@ -394,6 +411,183 @@ def _render_single_result(student_id: str, grades) -> None:
                 st.dataframe(
                     fb_df, hide_index=True, use_container_width=True
                 )
+
+
+def _bulk_csv_columns(n_questions: int) -> list[str]:
+    return [COL_STUDENT_ID] + [f"q{i + 1}" for i in range(n_questions)]
+
+
+def _csv_template_for_exam(questions: list[dict]) -> str:
+    """A one-row example CSV whose columns match the current exam."""
+    cols = _bulk_csv_columns(len(questions))
+    sample = ["EXAMPLE-001"] + [
+        f"(student's answer to: {q.get('question') or f'Q{i + 1}'})"
+        for i, q in enumerate(questions)
+    ]
+    return pd.DataFrame([sample], columns=cols).to_csv(index=False)
+
+
+def _students_from_csv(
+    df: pd.DataFrame, n_questions: int
+) -> tuple[list[dict], list[str]]:
+    """Turn an uploaded answers CSV into ``grade_class`` input.
+
+    Returns ``(students, problems)``. ``problems`` is non-empty when the CSV
+    cannot be graded at all (missing columns) or when individual rows were
+    skipped (no student ID). Column names are matched case-insensitively and
+    ignoring surrounding spaces, so ``Student_ID`` or `` Q1 `` still work.
+    Blank answers are kept as empty strings and score 0, just as an empty
+    box does in single-student grading.
+    """
+    expected = _bulk_csv_columns(n_questions)
+    by_norm = {str(c).strip().lower(): c for c in df.columns}
+    missing = [c for c in expected if c not in by_norm]
+    if missing:
+        return [], [
+            f"The CSV is missing these columns: {', '.join(missing)}. "
+            f"Expected: {', '.join(expected)} (one column per exam question, "
+            f"in order). Download the template to get the right layout."
+        ]
+
+    def cell(row, col: str) -> str:
+        v = row[by_norm[col]]
+        return "" if pd.isna(v) else str(v).strip()
+
+    students: list[dict] = []
+    problems: list[str] = []
+    for line_no, (_, row) in enumerate(df.iterrows(), start=2):
+        sid = cell(row, COL_STUDENT_ID)
+        if not sid:
+            problems.append(f"Row {line_no} has no student_id and was skipped.")
+            continue
+        students.append(
+            {
+                COL_STUDENT_ID: sid,
+                "answers": [cell(row, f"q{i + 1}") for i in range(n_questions)],
+            }
+        )
+
+    seen: dict[str, int] = {}
+    for s in students:
+        seen[s[COL_STUDENT_ID]] = seen.get(s[COL_STUDENT_ID], 0) + 1
+    dupes = [sid for sid, n in seen.items() if n > 1]
+    if dupes:
+        problems.append(
+            "These student IDs appear more than once; only the last row for "
+            f"each is kept: {', '.join(dupes)}."
+        )
+    return students, problems
+
+
+def _grade_bulk(grader: BertGrader) -> None:
+    questions = st.session_state.questions
+    n_q = len(questions)
+    st.markdown(
+        "Upload a CSV with **one row per student**. Columns: "
+        f"`{', '.join(_bulk_csv_columns(n_q))}` — one column per exam "
+        "question, in the same order as the **Setup** tab."
+    )
+    st.caption(
+        "Every answer is graded exactly as in single-student mode: by meaning "
+        "(the NLI cross-encoder), with the same contradiction, keyword-soup "
+        "and coverage checks."
+    )
+
+    st.download_button(
+        ":arrow_down_small: Download CSV template",
+        data=_csv_template_for_exam(questions),
+        file_name="grading_template.csv",
+        mime="text/csv",
+    )
+
+    uploaded = st.file_uploader(
+        "Upload student answers CSV",
+        type=["csv"],
+        key="bulk_uploader",
+    )
+    if uploaded is None:
+        return
+
+    try:
+        # dtype=str keeps IDs like "007" intact and stops pandas turning
+        # numeric-looking answers into floats.
+        df = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+    except Exception as e:
+        st.error(f"Could not read the CSV file: {e}")
+        return
+
+    students, problems = _students_from_csv(df, n_q)
+    for p in problems:
+        (st.warning if students else st.error)(p)
+    if not students:
+        return
+
+    st.write(f"Loaded **{len(students)}** student(s). Preview:")
+    preview = pd.DataFrame(
+        [
+            {COL_STUDENT_ID: s[COL_STUDENT_ID]}
+            | {f"q{i + 1}": a for i, a in enumerate(s["answers"])}
+            for s in students[:8]
+        ]
+    )
+    st.dataframe(preview, hide_index=True, use_container_width=True)
+
+    if st.button(":bar_chart: Grade all", type="primary"):
+        with st.spinner(f"Grading {len(students)} students with BERT..."):
+            rows = grader.grade_class(students, questions)
+        # Merge rather than overwrite, so students graded one at a time
+        # earlier are kept and a re-uploaded student's row is updated.
+        st.session_state.graded_students = _upsert_graded_rows(
+            st.session_state.graded_students, rows
+        )
+        flagged = sum(1 for r in rows if r.get(COL_NEEDS_REVIEW, 0) > 0)
+        msg = f"Graded {len(rows)} student(s). See the **Results** tab."
+        if flagged:
+            msg += f" {flagged} have answers flagged for review."
+        st.success(msg)
+
+
+def _show_feedback(result: str, note: str) -> None:
+    """A student's verdict and written feedback, coloured by verdict."""
+    box = (
+        st.success
+        if result == VERDICT_CORRECT
+        else st.warning
+        if result == VERDICT_PARTIAL
+        else st.error
+    )
+    box(f"**{result}** — {note}")
+
+
+def _feedback_columns(df: pd.DataFrame) -> list[str]:
+    return [c for c in df.columns if c.endswith("_result") or c.endswith("_feedback")]
+
+
+def _student_feedback_section(df: pd.DataFrame, edited: pd.DataFrame) -> None:
+    fb_cols = _feedback_columns(df)
+    if not fb_cols:
+        return
+    st.markdown("### Feedback for students")
+    st.caption(
+        "Written feedback for each answer: what the student got right, what "
+        "they missed, and any errors. It reflects the automatic grade, so "
+        "check it if you changed that student's mark above."
+    )
+    ids = df[COL_STUDENT_ID].astype(str).tolist()
+    pick = st.selectbox("Student", ids, key="feedback_student")
+    i = ids.index(pick)
+    questions = st.session_state.questions
+    n_q = sum(1 for c in fb_cols if c.endswith("_result"))
+    for q in range(n_q):
+        res_col, fb_col, mark_col = f"q{q + 1}_result", f"q{q + 1}_feedback", f"q{q + 1}_mark"
+        if res_col not in df.columns:
+            continue
+        title = questions[q]["question"] if q < len(questions) else f"Q{q + 1}"
+        mark = edited[mark_col].iloc[i] if mark_col in edited.columns else None
+        max_mark = questions[q]["max_mark"] if q < len(questions) else None
+        mark_txt = f" — {mark:.2f} / {max_mark:.0f}" if mark is not None and max_mark else ""
+        st.markdown(f"**Q{q + 1}. {title}**{mark_txt}")
+        _show_feedback(str(df[res_col].iloc[i]), str(df[fb_col].iloc[i]))
 
 
 def results_tab() -> None:
@@ -475,6 +669,8 @@ def results_tab() -> None:
             height=240,
         )
 
+    _student_feedback_section(df, edited)
+
     st.markdown("### Export")
     fname_safe = (
         st.session_state.exam_name.replace(" ", "_").replace("/", "-")
@@ -482,8 +678,13 @@ def results_tab() -> None:
     )
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
 
+    # Marks (with any manual overrides) plus each answer's verdict and
+    # written feedback, so the exported file can be shared with students.
+    export = edited.copy()
+    for c in _feedback_columns(df):
+        export[c] = df[c].values
     csv_buf = io.StringIO()
-    edited.to_csv(csv_buf, index=False)
+    export.to_csv(csv_buf, index=False)
     st.download_button(
         ":arrow_down_small: Download graded CSV",
         data=csv_buf.getvalue(),
